@@ -25,25 +25,29 @@ def build_parser() -> argparse.ArgumentParser:
         )
         p.add_argument("--include", action="append", default=[], metavar="GLOB", help="only commands matching")
         p.add_argument("--exclude", action="append", default=[], metavar="GLOB", help="no commands matching")
+        p.add_argument(
+            "--command",
+            help="how to run the CLI, shell-quoted (default: the target module with python -m)",
+        )
+        p.add_argument(
+            "--prefix-arg",
+            action="append",
+            default=[],
+            metavar="ARG",
+            help="argument placed before every command, such as a global option the parser does not declare",
+        )
+        p.add_argument("--raw", action="store_true", help="also expose an unchecked tool that takes argv")
+        p.add_argument(
+            "--env",
+            action="append",
+            default=[],
+            metavar="KEY=VALUE",
+            help="environment for the CLI, on top of EDITOR=VISUAL=GIT_EDITOR=false",
+        )
+        p.add_argument("--timeout", type=float, default=300.0, help="seconds per call (default %(default)s)")
 
-    serve = sub.add_parser("serve", help="run the MCP server on stdio")
-    target(serve)
-    serve.add_argument(
-        "--command",
-        help="how to run the CLI, shell-quoted (default: the target module with python -m)",
-    )
-    serve.add_argument(
-        "--prefix-arg",
-        action="append",
-        default=[],
-        metavar="ARG",
-        help="argument placed before every command, such as a global option the parser does not declare",
-    )
-    serve.add_argument("--raw", action="store_true", help="also expose an unchecked tool that takes argv")
-    serve.add_argument("--timeout", type=float, default=300.0, help="seconds per call (default %(default)s)")
-
-    tools = sub.add_parser("tools", help="print the tools as JSON")
-    target(tools)
+    target(sub.add_parser("serve", help="run the MCP server on stdio"))
+    target(sub.add_parser("tools", help="print the tools as JSON"))
     return parser
 
 
@@ -60,12 +64,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"argparse2mcp: {e}", file=sys.stderr)
         return 1
     config = server.Config(
-        command=tuple(shlex.split(args.command)) if getattr(args, "command", None) else _default_command(args.target),
-        prefix_args=tuple(getattr(args, "prefix_arg", ())),
+        command=tuple(shlex.split(args.command)) if args.command else _default_command(args.target),
+        prefix_args=tuple(args.prefix_arg),
         include=tuple(args.include),
         exclude=tuple(args.exclude),
-        raw=getattr(args, "raw", False),
-        timeout=getattr(args, "timeout", 300.0),
+        raw=args.raw,
+        timeout=args.timeout,
+        env={**server.NO_EDITOR, **dict(e.partition("=")[::2] for e in args.env)},
     )
     if args.verb == "tools":
         catalogue = server.Catalogue.of(parser, config)
