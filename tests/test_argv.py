@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import argparse
+import sys
+from pathlib import Path
 
 import pytest
 from hypothesis import given
@@ -25,6 +27,14 @@ def test_values_that_look_like_options_stay_values():
     assert (ns.name, ns.rest, ns.message, ns.number, ns.tag) == ("-x", ["--y", "-"], "--fix", -3, ["-a", "-b"])
 
 
+def test_an_empty_value_for_a_short_option():
+    assert parsed("kinds", {"name": "a", "number": None, "message": ""}).message == ""
+    p = argparse.ArgumentParser(prog="short")
+    p.add_argument("-r")
+    (cmd,) = commands(p)
+    assert to_argv(cmd, {"r": ""}) == ["-r", ""]
+
+
 def test_parent_options_go_before_their_subcommand():
     argv = to_argv(CMDS["group_push"], {"repository": "/r", "verbose": 2, "remote": "up", "bookmark": "main"})
     assert argv == ["--repository=/r", "-v", "-v", "group", "--remote=up", "push", "main"]
@@ -41,6 +51,38 @@ def test_pairs_and_extend():
     ns = parsed("kinds", {"name": "a", "pair": [["k", "v"], ["k2", "v2"]], "path": ["p", "q"]})
     assert ns.pair == [["k", "v"], ["k2", "v2"]]
     assert ns.path == ["p", "q"]
+
+
+def test_a_multi_value_option_leaves_the_positionals_alone():
+    ns = parsed("kinds", {"name": "a", "files": ["f", "g"], "rest": ["r"]})
+    assert (ns.files, ns.name, ns.rest) == (["f", "g"], "a", ["r"])
+
+
+def test_a_positional_may_share_the_subcommand_dest():
+    assert parsed("exec", {"command": "v"}).command == "v"
+
+
+def test_the_round_trip_runs_in_cwd(tmp_path):
+    def existing(s: str) -> str:
+        if not Path(s).exists():
+            raise argparse.ArgumentTypeError(f"{s} does not exist")
+        return s
+
+    p = argparse.ArgumentParser(prog="files")
+    p.add_argument("--file", type=existing)
+    (cmd,) = commands(p)
+    (tmp_path / "only-in-tmp").touch()
+    with pytest.raises(ArgvError, match="does not exist"):
+        to_argv(cmd, {"file": "only-in-tmp"})
+    assert to_argv(cmd, {"file": "only-in-tmp", "_cwd": str(tmp_path)}) == ["--file=only-in-tmp"]
+
+
+def test_a_parser_that_exits_does_not_stop_the_server():
+    p = argparse.ArgumentParser(prog="exits")
+    p.add_argument("--x", type=lambda s: sys.exit(3))
+    (cmd,) = commands(p)
+    with pytest.raises(ArgvError, match="SystemExit"):
+        to_argv(cmd, {"x": "1"})
 
 
 def test_remainder_passes_everything():
@@ -112,7 +154,7 @@ def _arguments(cmd):
     return st.fixed_dictionaries(required, optional=items)
 
 
-@pytest.mark.parametrize("name", ["kinds", "group_push", "group_fetch"])
+@pytest.mark.parametrize("name", ["kinds", "exec", "group_push", "group_fetch"])
 @given(data=st.data())
 def test_any_value_round_trips(name, data):
     to_argv(CMDS[name], data.draw(_arguments(CMDS[name])))

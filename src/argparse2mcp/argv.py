@@ -4,6 +4,7 @@ what the arguments said."""
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
 from typing import TYPE_CHECKING, Any, Final, NoReturn
 
@@ -23,16 +24,21 @@ class _ParseError(Exception):
     pass
 
 
+class _Incomparable(Exception):
+    pass
+
+
 def _long(action: argparse.Action) -> str:
     return max(action.option_strings, key=len)
 
 
-def _joined(flag: str, value: object) -> str:
+def _joined(flag: str, value: object) -> list[str]:
     # an attached value cannot be mistaken for an option, whatever it starts with
     text = str(value)
     if len(flag) == 2 and flag[0] != flag[1]:
-        return flag + text
-    return f"{flag}={text}"
+        # `-r` plus nothing attached is `-r` alone; an empty token is never an option
+        return [flag, text] if not text else [flag + text]
+    return [f"{flag}={text}"]
 
 
 def _toggle(action: argparse.Action, on: bool) -> str:
@@ -52,10 +58,12 @@ def _option_tokens(param: Param, value: Any) -> list[str]:
         case Shape.COUNT:
             return [flag] * int(value)
         case Shape.VALUE:
-            return [_joined(flag, value)]
+            return _joined(flag, value)
         case Shape.LIST:
             if isinstance(a, argparse._AppendAction | argparse._ExtendAction):
-                return [_joined(flag, v) for v in value]
+                return [t for v in value for t in _joined(flag, v)]
+            if len(value) == 1:
+                return _joined(flag, value[0])
             return [flag, *map(str, value)] if value else []
         case Shape.LISTS:
             return [t for item in value for t in (flag, *map(str, item))]
@@ -120,7 +128,19 @@ def build(cmd: Command, arguments: Mapping[str, Any]) -> list[str]:
             if not p.action.option_strings:
                 positional += _positional_tokens(p, arguments[p.key])
         remainder = any(p.action.nargs == argparse.REMAINDER for p in here)
-        if level.token is None and not remainder and any(t.startswith("-") for t in positional):
+        # an option taking several values would swallow the positionals after it
+        swallows = any(
+            p.action.option_strings
+            and not isinstance(p.action, argparse._AppendAction | argparse._ExtendAction)
+            and shape(p.action) is Shape.LIST
+            for p in here
+        )
+        if (
+            level.token is None
+            and positional
+            and not remainder
+            and (swallows or any(t.startswith("-") for t in positional))
+        ):
             argv.append("--")
         argv += positional
         if level.token is not None:
@@ -134,7 +154,11 @@ def _expected(param: Param, value: Any, parser: argparse.ArgumentParser) -> tupl
     a = param.action
 
     def conv(v: object) -> Any:
-        return parser._get_value(a, str(v))
+        first = parser._get_value(a, str(v))
+        # a type without value equality cannot be compared: check acceptance only
+        if first != parser._get_value(a, str(v)):
+            raise _Incomparable
+        return first
 
     base = copy.copy(a.default) if isinstance(a.default, list) else []
     match shape(a):
@@ -179,15 +203,18 @@ def verify(cmd: Command, arguments: Mapping[str, Any], argv: list[str]) -> None:
     what the arguments asked for."""
     try:
         ns = _parse(cmd, argv)
-    except _ParseError as e:
+    except (_ParseError, argparse.ArgumentError) as e:
         msg = f"the CLI rejects {argv}: {e}"
         raise ArgvError(msg) from e
-    except argparse.ArgumentError as e:
-        msg = f"the CLI rejects {argv}: {e}"
+    # the CLI's own type callables and actions run here; none may stop the server
+    except (Exception, SystemExit) as e:
+        msg = f"the CLI's parser failed on {argv}: {type(e).__name__}: {e}"
         raise ArgvError(msg) from e
+    dests = {p.action.dest for p in cmd.params}
     for level in cmd.levels:
         sub = next((a for a in level.parser._actions if isinstance(a, argparse._SubParsersAction)), None)
-        if level.token is not None and sub is not None and sub.dest != argparse.SUPPRESS:
+        # an argument that shares the subcommand's dest overwrites it in the namespace
+        if level.token is not None and sub is not None and sub.dest != argparse.SUPPRESS and sub.dest not in dests:
             got = getattr(ns, sub.dest, None)
             if got not in _aliases(sub, level.token):
                 msg = f"{argv} selects subcommand {got!r}, not {level.token!r}"
@@ -195,7 +222,10 @@ def verify(cmd: Command, arguments: Mapping[str, Any], argv: list[str]) -> None:
     for p in cmd.params:
         if p.key not in arguments or arguments[p.key] is None or not is_known(p.action):
             continue
-        check, want = _expected(p, arguments[p.key], cmd.levels[p.level].parser)
+        try:
+            check, want = _expected(p, arguments[p.key], cmd.levels[p.level].parser)
+        except _Incomparable:
+            continue
         if not check:
             continue
         got = getattr(ns, p.action.dest, None)
@@ -211,5 +241,13 @@ def _aliases(sub: argparse._SubParsersAction, token: str) -> set[str]:
 
 def to_argv(cmd: Command, arguments: Mapping[str, Any]) -> list[str]:
     argv = build(cmd, arguments)
-    verify(cmd, arguments, argv)
+    # a type that checks a path must see the directory the CLI will run in;
+    # verify never awaits, so no other call observes the changed cwd
+    cwd = arguments.get(CWD)
+    try:
+        with contextlib.chdir(cwd) if cwd else contextlib.nullcontext():
+            verify(cmd, arguments, argv)
+    except OSError as e:
+        msg = f"{CWD}: {e}"
+        raise ArgvError(msg) from e
     return argv

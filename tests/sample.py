@@ -29,6 +29,10 @@ def build_parser() -> argparse.ArgumentParser:
     kinds.add_argument("--pair", nargs=2, action="append")
     kinds.add_argument("--color-words", action=argparse.BooleanOptionalAction)
     kinds.add_argument("--hidden", help=argparse.SUPPRESS)
+    kinds.add_argument("--files", nargs="*")
+
+    clash = sub.add_parser("exec", help="a positional that shares the subcommand dest")
+    clash.add_argument("command")
 
     mutex = sub.add_parser("mutex", help="a mutually exclusive group")
     g = mutex.add_mutually_exclusive_group(required=True)
