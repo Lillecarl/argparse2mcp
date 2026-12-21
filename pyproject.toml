@@ -1,0 +1,35 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "argparse2mcp"
+version = "0.1.0"
+description = "Serve an argparse CLI's commands as MCP tools, with argv proven by the CLI's own parser."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "EUPL-1.2"
+dependencies = ["anyio>=4", "mcp>=2.3"]
+
+[project.optional-dependencies]
+test = ["pytest", "hypothesis"]
+
+[project.scripts]
+argparse2mcp = "argparse2mcp.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/argparse2mcp"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+anyio_mode = "auto"
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "RUF", "TID"]
+ignore = ["SLF001"]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"asyncio".msg = "use anyio"
