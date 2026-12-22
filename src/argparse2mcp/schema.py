@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Final
 
@@ -119,12 +120,29 @@ def property_schema(param: Param) -> dict[str, Any]:
 def _mutex_notes(cmd: Command) -> list[str]:
     keys = {id(p.action): p.key for p in cmd.params}
     notes: list[str] = []
+    pairs: list[list[str]] = []
     for level in cmd.levels:
         for group in level.parser._mutually_exclusive_groups:
             names = [keys[id(a)] for a in group._group_actions if id(a) in keys]
-            if len(names) > 1:
-                rule = "exactly one" if group.required else "at most one"
-                notes.append(f"Give {rule} of: {', '.join(names)}.")
+            if group.required and len(names) > 1:
+                notes.append(f"Give exactly one of: {', '.join(names)}.")
+            elif len(names) == 2:
+                pairs.append(names)
+            elif names[1:]:
+                notes.append(f"Give at most one of: {', '.join(names)}.")
+    return notes + _pair_notes(pairs)
+
+
+def _pair_notes(pairs: list[list[str]]) -> list[str]:
+    """One line per name that refuses several others, not one per pair."""
+    notes: list[str] = []
+    while pairs:
+        hub, count = Counter(name for pair in pairs for name in pair).most_common(1)[0]
+        if count == 1:
+            return notes + [f"Give at most one of: {', '.join(pair)}." for pair in pairs]
+        others = dict.fromkeys(name for pair in pairs if hub in pair for name in pair if name != hub)
+        notes.append(f"Do not give {hub} with: {', '.join(others)}.")
+        pairs = [pair for pair in pairs if hub not in pair]
     return notes
 
 
