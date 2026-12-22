@@ -7,6 +7,7 @@ import fnmatch
 import json
 import os
 from dataclasses import dataclass, field
+from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Final, TypeAlias
 
 import anyio
@@ -24,6 +25,8 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
 
 RAW_ARGS: Final = "args"
+COMMAND: Final = "command"
+ARGUMENTS: Final = "arguments"
 # a command that opens an editor fails at once instead of hanging the call
 NO_EDITOR: Final = {"EDITOR": "false", "VISUAL": "false", "GIT_EDITOR": "false"}
 
@@ -62,6 +65,7 @@ class Config:
     output: str = Output.TEXT
     # None: run `command` as a subprocess
     runner: Runner | None = None
+    mode: str = "tools"
 
     def __post_init__(self) -> None:
         check_output(self.output)
@@ -74,11 +78,27 @@ def selected(cmd: Command, include: Sequence[str], exclude: Sequence[str]) -> bo
     return not any(fnmatch.fnmatchcase(path, g) for g in exclude)
 
 
+class Mode(StrEnum):
+    TOOLS = "tools"  # one tool per command: for clients that defer tool schemas
+    CATALOG = "catalog"  # a describe tool and a run tool: for clients that load every schema
+
+
+@dataclass(frozen=True, slots=True)
+class Call:
+    """What a tool call resolved to: a checked argv to run, or a description to return."""
+
+    argv: list[str] | None
+    arguments: Mapping[str, Any]
+    output: str | None = None
+    described: types.CallToolResult | None = None
+
+
 @dataclass(frozen=True, slots=True)
 class Catalogue:
     prog: str
     tools: dict[str, Command]
     raw_name: str | None
+    mode: Mode = Mode.TOOLS
 
     @classmethod
     def of(cls, parser: argparse.ArgumentParser, config: Config) -> Catalogue:
@@ -93,13 +113,32 @@ class Catalogue:
         raw_name = None
         if config.raw:
             raw_name = tool_name(parser.prog, ()) + "_raw"
-        return cls(parser.prog, tools, raw_name)
+        return cls(parser.prog, tools, raw_name, Mode(config.mode))
+
+    @property
+    def run_name(self) -> str:
+        return tool_name(self.prog, ())
+
+    @property
+    def describe_name(self) -> str:
+        return self.run_name + "_describe"
+
+    def command(self, ref: str) -> Command:
+        """A command by its path (`git push`) or its tool name (`git_push`)."""
+        for name, cmd in self.tools.items():
+            if ref in (name, " ".join(cmd.path)):
+                return cmd
+        msg = f"no command {ref!r}; {self.describe_name} lists them"
+        raise KeyError(msg)
 
     def list(self) -> list[types.Tool]:
-        out = [
-            types.Tool(name=name, description=tool_description(cmd, self.prog), input_schema=input_schema(cmd))
-            for name, cmd in self.tools.items()
-        ]
+        if self.mode is Mode.CATALOG:
+            out = self._catalog_tools()
+        else:
+            out = [
+                types.Tool(name=name, description=tool_description(cmd, self.prog), input_schema=input_schema(cmd))
+                for name, cmd in self.tools.items()
+            ]
         if self.raw_name:
             out.append(
                 types.Tool(
@@ -120,14 +159,75 @@ class Catalogue:
             )
         return out
 
-    def argv(self, name: str, arguments: Mapping[str, Any]) -> list[str]:
+    def _catalog_tools(self) -> list[types.Tool]:
+        paths = ", ".join(" ".join(cmd.path) or self.prog for cmd in self.tools.values())
+        describe = types.Tool(
+            name=self.describe_name,
+            description=f"Describe a {self.prog} command: what it does and the arguments "
+            f"{self.run_name} takes for it. Without a command, list every command.",
+            input_schema={
+                "type": "object",
+                "properties": {COMMAND: {"type": "string", "description": "A command path, such as 'git push'."}},
+                "additionalProperties": False,
+            },
+        )
+        run = types.Tool(
+            name=self.run_name,
+            description=f"Run a {self.prog} command. {self.describe_name} gives the arguments each "
+            f"command takes; the call is refused unless {self.prog}'s own parser reads them back "
+            f"unchanged. Commands: {paths}.",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    COMMAND: {"type": "string", "description": "A command path, such as 'git push'."},
+                    ARGUMENTS: {"type": "object", "description": f"The arguments {self.describe_name} lists."},
+                    CWD: {"type": "string", "description": "Working directory for the command."},
+                    STDIN: {"type": "string", "description": "Text for the command's standard input."},
+                },
+                "required": [COMMAND],
+                "additionalProperties": False,
+            },
+        )
+        return [describe, run]
+
+    def _describe(self, ref: str | None) -> types.CallToolResult:
+        if not ref:
+            listing = [
+                {"command": " ".join(c.path), "help": c.help.splitlines()[0] if c.help else ""}
+                for c in self.tools.values()
+            ]
+            text = "\n".join(f"{c['command']}: {c['help']}" for c in listing)
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text=text)], structured_content={"commands": listing}
+            )
+        cmd = self.command(ref)
+        description = tool_description(cmd, self.prog)
+        schema = input_schema(cmd)
+        text = f"{description}\n\nArguments (JSON Schema):\n{json.dumps(schema, indent=1)}"
+        return types.CallToolResult(
+            content=[types.TextContent(type="text", text=text)],
+            structured_content={"command": " ".join(cmd.path), "description": description, "input_schema": schema},
+        )
+
+    def resolve(self, name: str, arguments: Mapping[str, Any]) -> Call:
         if name == self.raw_name:
-            return [str(a) for a in arguments.get(RAW_ARGS, [])]
-        cmd = self.tools.get(name)
+            return Call([str(a) for a in arguments.get(RAW_ARGS, [])], arguments)
+        if self.mode is Mode.CATALOG:
+            if name == self.describe_name:
+                return Call(None, arguments, described=self._describe(arguments.get(COMMAND)))
+            if name == self.run_name:
+                cmd = self.command(str(arguments.get(COMMAND, "")))
+                inner = arguments.get(ARGUMENTS) or {}
+                if not isinstance(inner, dict):
+                    msg = f"{ARGUMENTS}: expected an object, got {inner!r}"
+                    raise TypeError(msg)
+                merged = {**inner, **{k: arguments[k] for k in (CWD, STDIN) if k in arguments}}
+                return Call(argv_mod.to_argv(cmd, merged), merged, cmd.output)
+        cmd = self.tools.get(name) if self.mode is Mode.TOOLS else None
         if cmd is None:
             msg = f"no tool named {name!r}"
             raise KeyError(msg)
-        return argv_mod.to_argv(cmd, arguments)
+        return Call(argv_mod.to_argv(cmd, arguments), arguments, cmd.output)
 
 
 def _text(data: bytes, limit: int) -> str:
@@ -215,13 +315,15 @@ def create(parser: argparse.ArgumentParser, config: Config) -> Server[Any]:
         return types.ListToolsResult(tools=catalogue.list())
 
     async def call_tool(_ctx: ServerRequestContext, params: types.CallToolRequestParams) -> types.CallToolResult:
-        arguments = params.arguments or {}
         try:
-            args = catalogue.argv(params.name, arguments)
+            call = catalogue.resolve(params.name, params.arguments or {})
         except (argv_mod.ArgvError, KeyError, ValueError, TypeError) as e:
-            return _error(str(e))
-        cmd = catalogue.tools.get(params.name)
-        return await run(config, args, arguments, cmd.output if cmd else None)
+            return _error(str(e).strip("'\""))
+        if call.described is not None:
+            return call.described
+        if call.argv is None:
+            return _error(f"{params.name} resolved to nothing to run")
+        return await run(config, call.argv, call.arguments, call.output)
 
     return Server(f"argparse2mcp-{parser.prog}", on_list_tools=list_tools, on_call_tool=call_tool)
 
@@ -232,10 +334,12 @@ async def serve_stdio(server: Server[Any]) -> None:
 
 
 __all__ = [
+    "Call",
     "Catalogue",
     "Completed",
     "Config",
     "Invocation",
+    "Mode",
     "Runner",
     "create",
     "result",

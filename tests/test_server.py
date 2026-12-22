@@ -145,3 +145,30 @@ async def test_the_cli_runs_without_a_controlling_terminal():
     async with Client(server(command=leader, raw=True)) as client:
         result = await client.call_tool("sample_raw", {"args": []})
     assert result.structured_content["stdout"].strip() == "True"
+
+
+@pytest.mark.anyio
+async def test_catalog_mode_serves_two_tools():
+    async with Client(server(mode="catalog", raw=True)) as client:
+        names = sorted(t.name for t in (await client.list_tools()).tools)
+    assert names == ["sample", "sample_describe", "sample_raw"]
+
+
+@pytest.mark.anyio
+async def test_catalog_describe_lists_then_describes():
+    async with Client(server(mode="catalog")) as client:
+        listing = await client.call_tool("sample_describe", {})
+        push = await client.call_tool("sample_describe", {"command": "group push"})
+    assert {"command": "group push", "help": "push a bookmark"} in listing.structured_content["commands"]
+    assert "bookmark" in push.structured_content["input_schema"]["properties"]
+
+
+@pytest.mark.anyio
+async def test_catalog_run_keeps_the_round_trip():
+    async with Client(server(mode="catalog")) as client:
+        ok = await client.call_tool("sample", {"command": "group push", "arguments": {"bookmark": "-b"}, "_cwd": "/"})
+        refused = await client.call_tool("sample", {"command": "mutex", "arguments": {"before": "a", "after": "b"}})
+        unknown = await client.call_tool("sample", {"command": "nope"})
+    assert ok.structured_content["result"]["bookmark"] == "-b"
+    assert refused.is_error and "not allowed with" in refused.content[0].text
+    assert unknown.is_error and "sample_describe lists them" in unknown.content[0].text

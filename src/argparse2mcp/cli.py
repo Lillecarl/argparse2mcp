@@ -51,6 +51,13 @@ def build_parser() -> argparse.ArgumentParser:
             metavar="KIND",
             help="what commands print unless they declare it: text, json or image/<type> (default %(default)s)",
         )
+        p.add_argument(
+            "--mode",
+            choices=[m.value for m in server.Mode],
+            default=server.Mode.TOOLS.value,
+            help="tools: one tool per command, for clients that defer tool schemas; catalog: a describe "
+            "tool and a run tool, for clients that load every schema (default %(default)s)",
+        )
         p.add_argument("--timeout", type=float, default=300.0, help="seconds per call (default %(default)s)")
 
     target(sub.add_parser("serve", help="run the MCP server on stdio"))
@@ -78,6 +85,7 @@ def main(argv: list[str] | None = None) -> int:
         raw=args.raw,
         timeout=args.timeout,
         output=args.output,
+        mode=args.mode,
         env={**server.NO_EDITOR, **dict(e.partition("=")[::2] for e in args.env)},
     )
     if args.verb == "tools":
