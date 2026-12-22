@@ -62,7 +62,10 @@ tags.output(render_parser, "image/png") # stdout is a PNG
 ```
 
 The marks are a parser default and an Action attribute, so the CLI
-parses as before. Commands and options declared `deprecated=True`
+parses as before. The keys are a stable contract: a CLI that must not
+import argparse2mcp at startup can set them itself, with
+`parser.set_defaults(_argparse2mcp_hidden=True)` and
+`parser.set_defaults(_argparse2mcp_output="json")`. Commands and options declared `deprecated=True`
 (Python 3.13) are left out too. Hiding a required option makes the
 command uncallable, so hide the command instead.
 
