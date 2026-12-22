@@ -8,6 +8,8 @@ import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final
 
+from . import tags
+
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
 
@@ -46,6 +48,8 @@ class Command:
     params: tuple[Param, ...]
     help: str
     name: str = field(default="")
+    # an output kind the CLI declared with `tags.output`; None: the server's default
+    output: str | None = None
 
     @property
     def root(self) -> argparse.ArgumentParser:
@@ -116,7 +120,7 @@ def _own_actions(parser: argparse.ArgumentParser) -> Iterator[argparse.Action]:
     for action in parser._actions:
         if isinstance(action, argparse._SubParsersAction | argparse._HelpAction | argparse._VersionAction):
             continue
-        if action.help == argparse.SUPPRESS:
+        if action.help == argparse.SUPPRESS or tags.action_hidden(action):
             continue
         yield action
 
@@ -134,6 +138,8 @@ def _walk(
         if id(child) in seen:  # an alias of a subcommand already walked
             continue
         seen.add(id(child))
+        if tags.deprecated_command(sub, token):
+            continue
         yield from _walk(child, (*path, token), (*levels, Level(parser, token)), helps.get(token, ""))
 
 
@@ -151,6 +157,9 @@ def _option_key(action: argparse.Action) -> str | None:
 def commands(parser: argparse.ArgumentParser) -> list[Command]:
     out: list[Command] = []
     for path, levels, help_ in _walk(parser, (), (), parser.description or ""):
+        parsers = [level.parser for level in levels]
+        if tags.command_hidden(parsers):
+            continue
         params: list[Param] = []
         taken: set[str] = set()
         for i, level in enumerate(levels):
@@ -172,6 +181,7 @@ def commands(parser: argparse.ArgumentParser) -> list[Command]:
             params=tuple(params),
             help=(levels[-1].parser.description or help_ or "").strip(),
             name=tool_name(parser.prog, path),
+            output=tags.command_output(parsers),
         )
         out.append(cmd)
     return out

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from . import tags
 from .argv import ArgvError, to_argv
 from .introspect import Command, IntrospectError, capture, commands, load
 from .schema import input_schema
@@ -18,5 +19,6 @@ __all__ = [
     "create",
     "input_schema",
     "load",
+    "tags",
     "to_argv",
 ]

@@ -29,7 +29,7 @@ def anyio_backend():
 async def test_lists_one_tool_per_command():
     async with Client(server()) as client:
         tools = {t.name: t for t in (await client.list_tools()).tools}
-    assert sorted(tools) == ["exec", "group_fetch", "group_push", "kinds", "mutex", "run"]
+    assert sorted(tools) == ["debug_served", "exec", "group_fetch", "group_push", "kinds", "mutex", "png", "run"]
     assert "Give exactly one of: before, after." in tools["mutex"].description
 
 

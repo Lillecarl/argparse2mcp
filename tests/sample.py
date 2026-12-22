@@ -5,6 +5,9 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from typing import Final
+
+from argparse2mcp import tags
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -30,6 +33,7 @@ def build_parser() -> argparse.ArgumentParser:
     kinds.add_argument("--color-words", action=argparse.BooleanOptionalAction)
     kinds.add_argument("--hidden", help=argparse.SUPPRESS)
     kinds.add_argument("--files", nargs="*")
+    tags.hide(kinds.add_argument("--internal"))
 
     clash = sub.add_parser("exec", help="a positional that shares the subcommand dest")
     clash.add_argument("command")
@@ -50,11 +54,31 @@ def build_parser() -> argparse.ArgumentParser:
     push.add_argument("bookmark", nargs="?")
     push.add_argument("--dry-run", action="store_true")
     nested.add_parser("fetch", description="Fetch from the remote.")
+    tags.output(group, "json")
+
+    debug = sub.add_parser("debug", help="hidden, with its subcommands")
+    tags.hide(debug)
+    inner = debug.add_subparsers(dest="what", required=True)
+    inner.add_parser("internals")
+    tags.hide(inner.add_parser("served", help="served again under a hidden parent"), False)
+
+    # add_parser(deprecated=...) is Python 3.13+
+    old = {"deprecated": True} if sys.version_info >= (3, 13) else {}
+    sub.add_parser("legacy", help="deprecated", **old)
+
+    png = sub.add_parser("png", help="prints a PNG")
+    tags.output(png, "image/png")
     return p
+
+
+PNG: Final = b"\x89PNG\r\n\x1a\n"
 
 
 def main(argv: list[str] | None = None) -> int:
     ns = build_parser().parse_args(argv)
+    if ns.command == "png":
+        sys.stdout.buffer.write(PNG)
+        return 0
     json.dump(vars(ns), sys.stdout, sort_keys=True)
     return 0
 

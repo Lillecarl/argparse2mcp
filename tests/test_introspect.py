@@ -10,7 +10,7 @@ def by_name():
 
 
 def test_one_tool_per_leaf_and_no_alias_copies():
-    assert sorted(by_name()) == ["exec", "group_fetch", "group_push", "kinds", "mutex", "run"]
+    assert sorted(by_name()) == ["debug_served", "exec", "group_fetch", "group_push", "kinds", "mutex", "png", "run"]
 
 
 def test_parent_options_belong_to_every_leaf():
