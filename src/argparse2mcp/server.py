@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import base64
 import fnmatch
+import json
 import os
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, TypeAlias
 
 import anyio
 import mcp_types as types
@@ -15,14 +17,35 @@ from mcp.server.stdio import stdio_server
 from . import argv as argv_mod
 from .introspect import Command, commands, tool_name
 from .schema import CWD, STDIN, input_schema, tool_description
+from .tags import Output, check_output
 
 if TYPE_CHECKING:
     import argparse
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Mapping, Sequence
 
 RAW_ARGS: Final = "args"
 # a command that opens an editor fails at once instead of hanging the call
 NO_EDITOR: Final = {"EDITOR": "false", "VISUAL": "false", "GIT_EDITOR": "false"}
+
+
+@dataclass(frozen=True, slots=True)
+class Invocation:
+    """One checked call: the CLI's argv (without the program), and its context."""
+
+    argv: tuple[str, ...]
+    cwd: str | None
+    stdin: bytes
+    env: Mapping[str, str]
+
+
+@dataclass(frozen=True, slots=True)
+class Completed:
+    exit_code: int
+    stdout: bytes
+    stderr: bytes
+
+
+Runner: TypeAlias = "Callable[[Invocation], Awaitable[Completed]]"
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,6 +58,13 @@ class Config:
     timeout: float = 300.0
     max_output: int = 1 << 20
     env: Mapping[str, str] = field(default_factory=lambda: dict(NO_EDITOR))
+    # what a command prints unless it declares otherwise (tags.output)
+    output: str = Output.TEXT
+    # None: run `command` as a subprocess
+    runner: Runner | None = None
+
+    def __post_init__(self) -> None:
+        check_output(self.output)
 
 
 def selected(cmd: Command, include: Sequence[str], exclude: Sequence[str]) -> bool:
@@ -111,34 +141,69 @@ def _error(text: str) -> types.CallToolResult:
     return types.CallToolResult(content=[types.TextContent(type="text", text=text)], is_error=True)
 
 
-async def run(config: Config, args: Sequence[str], arguments: Mapping[str, Any]) -> types.CallToolResult:
-    full = [*config.command, *config.prefix_args, *args]
-    stdin = str(arguments.get(STDIN) or "").encode()
-    try:
-        with anyio.fail_after(config.timeout):
-            proc = await anyio.run_process(
-                full,
-                input=stdin,
-                cwd=arguments.get(CWD) or None,
-                env={**os.environ, **config.env},
-                check=False,
-            )
-    except TimeoutError:
-        return _error(f"{full} ran past {config.timeout}s and was killed")
-    except OSError as e:
-        return _error(f"{full} did not start: {e}")
-    out = _text(proc.stdout, config.max_output)
-    err = _text(proc.stderr, config.max_output)
+def subprocess_runner(command: Sequence[str]) -> Runner:
+    """Run the CLI as `command` followed by the checked argv."""
+
+    async def run(inv: Invocation) -> Completed:
+        proc = await anyio.run_process(
+            [*command, *inv.argv],
+            input=inv.stdin,
+            cwd=inv.cwd,
+            env={**os.environ, **inv.env},
+            check=False,
+            # no controlling terminal: a command that opens /dev/tty to ask a
+            # person fails at once instead of waiting out the timeout
+            start_new_session=True,
+        )
+        return Completed(proc.returncode, proc.stdout, proc.stderr)
+
+    return run
+
+
+def result(kind: str, inv: Invocation, done: Completed, limit: int) -> types.CallToolResult:
+    """Shape what the CLI printed as `kind` says: text, json or image/<type>."""
+    err = _text(done.stderr, limit)
+    meta: dict[str, Any] = {"argv": list(inv.argv), "exit_code": done.exit_code, "stderr": err}
+    stderr_block = [types.TextContent(type="text", text="[stderr]\n" + err)] if err else []
+    if done.exit_code == 0 and kind.startswith("image/"):
+        image = types.ImageContent(type="image", data=base64.b64encode(done.stdout).decode(), mime_type=kind)
+        return types.CallToolResult(content=[image, *stderr_block], structured_content=meta)
+    out = _text(done.stdout, limit)
     text = out
     if err:
         text += ("\n" if text and not text.endswith("\n") else "") + "[stderr]\n" + err
-    if proc.returncode:
-        text += f"\n[exit {proc.returncode}]"
-    return types.CallToolResult(
-        content=[types.TextContent(type="text", text=text)],
-        structured_content={"argv": full, "exit_code": proc.returncode, "stdout": out, "stderr": err},
-        is_error=proc.returncode != 0,
+    if done.exit_code:
+        text += f"\n[exit {done.exit_code}]"
+    content: list[types.ContentBlock] = [types.TextContent(type="text", text=text)]
+    if done.exit_code or kind != Output.JSON:
+        return types.CallToolResult(
+            content=content, structured_content={**meta, "stdout": out}, is_error=done.exit_code != 0
+        )
+    try:
+        parsed = json.loads(done.stdout)
+    except ValueError as e:
+        return _error(f"{text}\n[stdout is not JSON: {e}]")
+    return types.CallToolResult(content=content, structured_content={**meta, "result": parsed})
+
+
+async def run(
+    config: Config, args: Sequence[str], arguments: Mapping[str, Any], kind: str | None = None
+) -> types.CallToolResult:
+    inv = Invocation(
+        argv=(*config.prefix_args, *args),
+        cwd=arguments.get(CWD) or None,
+        stdin=str(arguments.get(STDIN) or "").encode(),
+        env=config.env,
     )
+    runner = config.runner or subprocess_runner(config.command)
+    try:
+        with anyio.fail_after(config.timeout):
+            done = await runner(inv)
+    except TimeoutError:
+        return _error(f"{list(inv.argv)} ran past {config.timeout}s and was stopped")
+    except OSError as e:
+        return _error(f"{list(inv.argv)} did not start: {e}")
+    return result(kind or config.output, inv, done, config.max_output)
 
 
 def create(parser: argparse.ArgumentParser, config: Config) -> Server[Any]:
@@ -155,7 +220,8 @@ def create(parser: argparse.ArgumentParser, config: Config) -> Server[Any]:
             args = catalogue.argv(params.name, arguments)
         except (argv_mod.ArgvError, KeyError, ValueError, TypeError) as e:
             return _error(str(e))
-        return await run(config, args, arguments)
+        cmd = catalogue.tools.get(params.name)
+        return await run(config, args, arguments, cmd.output if cmd else None)
 
     return Server(f"argparse2mcp-{parser.prog}", on_list_tools=list_tools, on_call_tool=call_tool)
 
@@ -165,4 +231,15 @@ async def serve_stdio(server: Server[Any]) -> None:
         await server.run(read, write, server.create_initialization_options())
 
 
-__all__ = ["Catalogue", "Config", "create", "run", "serve_stdio"]
+__all__ = [
+    "Catalogue",
+    "Completed",
+    "Config",
+    "Invocation",
+    "Runner",
+    "create",
+    "result",
+    "run",
+    "serve_stdio",
+    "subprocess_runner",
+]

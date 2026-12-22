@@ -9,7 +9,7 @@ import sys
 
 import anyio
 
-from . import introspect, server
+from . import introspect, server, tags
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -44,6 +44,13 @@ def build_parser() -> argparse.ArgumentParser:
             metavar="KEY=VALUE",
             help="environment for the CLI, on top of EDITOR=VISUAL=GIT_EDITOR=false",
         )
+        p.add_argument(
+            "--output",
+            default="text",
+            type=tags.check_output,
+            metavar="KIND",
+            help="what commands print unless they declare it: text, json or image/<type> (default %(default)s)",
+        )
         p.add_argument("--timeout", type=float, default=300.0, help="seconds per call (default %(default)s)")
 
     target(sub.add_parser("serve", help="run the MCP server on stdio"))
@@ -70,6 +77,7 @@ def main(argv: list[str] | None = None) -> int:
         exclude=tuple(args.exclude),
         raw=args.raw,
         timeout=args.timeout,
+        output=args.output,
         env={**server.NO_EDITOR, **dict(e.partition("=")[::2] for e in args.env)},
     )
     if args.verb == "tools":
