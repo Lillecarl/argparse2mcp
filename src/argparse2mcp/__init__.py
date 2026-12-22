@@ -6,14 +6,17 @@ from . import tags
 from .argv import ArgvError, to_argv
 from .introspect import Command, IntrospectError, capture, commands, load
 from .schema import input_schema
-from .server import Catalogue, Config, create
+from .server import Catalogue, Completed, Config, Invocation, Mode, create
 
 __all__ = [
     "ArgvError",
     "Catalogue",
     "Command",
+    "Completed",
     "Config",
     "IntrospectError",
+    "Invocation",
+    "Mode",
     "capture",
     "commands",
     "create",
